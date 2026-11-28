@@ -39,7 +39,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     check_tensor(x, torch::kBFloat16, {m, k});
     check_tensor(weight, torch::kBFloat16, {n, k});
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= n and num_topk <= 32 and ep_rank >= 0 and std::isfinite(routed_scaling_factor));
-    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus");
+    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "softmax");
     if (not use_shared_as_routed) {
         num_shared_experts = 0;
     } else {
@@ -69,13 +69,21 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     }
 
     // Output tensors
+    // Simple routing (no mask / image bias / fixed routing / physical map /
+    // unmapped output / random routing) emits compact int32 ids: the kernel
+    // stores them contiguously instead of as int64 lanes, so the serving stack
+    // (expert dispatch, EPLB, rerouting) gets the dtype it indexes with and no
+    // downstream conversion kernel is needed.
+    const bool compact_ids = not (mask.has_value() or image_bias.has_value() or fix_routing_mask.has_value() or
+                                  to_physical_map.has_value() or unmapped_topk_idx.has_value() or force_random.has_value());
+    const auto ids_dtype = compact_ids ? torch::kInt32 : torch::kInt64;
     torch::Tensor topk_idx, topk_weights;
     if (out.has_value()) {
         std::tie(topk_idx, topk_weights) = *out;
-        check_tensor(topk_idx, torch::kLong, {m, num_physical_topk});
+        check_tensor(topk_idx, ids_dtype, {m, num_physical_topk});
         check_tensor(topk_weights, torch::kFloat, {m, num_physical_topk});
     } else {
-        topk_idx = torch::empty({m, num_physical_topk}, x.options().dtype(torch::kInt64));
+        topk_idx = torch::empty({m, num_physical_topk}, x.options().dtype(ids_dtype));
         topk_weights = torch::empty({m, num_physical_topk}, x.options().dtype(torch::kFloat32));
     }
     if (m == 0)
@@ -89,8 +97,8 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     // Fix the lane width of each token's weight reduction, including partially filled batches.
     const uint32_t num_fixed_rows = runtime->get_deterministic_algorithms()
         ? layout::get_num_packed_rows(8, num_physical_topk, simple_routing) : 0;
-    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
-                                 runtime->get_num_sms(), simple_routing, num_fixed_rows);
+    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
+                                 runtime->get_num_sms(), simple_routing, num_fixed_rows, scoring_func);
     const auto cached = configs.get_or_create(key, [&] {
         return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows));
     });
